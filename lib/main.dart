@@ -1,5 +1,9 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -175,6 +179,19 @@ class NotesDb {
     return db.delete('notes', where: 'id = ?', whereArgs: [id]);
   }
 
+  /// 关键词搜索：参数化 LIKE，用户输入只作为值，无法改写 SQL（EX23 防线）。
+  static Future<List<Note>> search(String keyword) async {
+    final db = await database;
+    final like = '%$keyword%';
+    final rows = await db.query(
+      'notes',
+      where: 'title LIKE ? OR body LIKE ?',
+      whereArgs: [like, like],
+      orderBy: 'pinned DESC, updatedAt DESC',
+    );
+    return [for (final r in rows) Note.fromMap(r)];
+  }
+
   /// 首次空库时注入示例数据，方便演示 CRUD 与搜索。
   static Future<void> seedIfEmpty() async {
     final list = await all();
@@ -217,13 +234,21 @@ class NotesListPage extends StatefulWidget {
 }
 
 class _NotesListPageState extends State<NotesListPage> {
+  final TextEditingController _searchCtrl = TextEditingController();
   List<Note> _notes = [];
+  List<Note> _displayed = [];
   bool _loading = true;
 
   @override
   void initState() {
     super.initState();
     _reload();
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
   Future<void> _reload() async {
@@ -233,8 +258,33 @@ class _NotesListPageState extends State<NotesListPage> {
     if (!mounted) return;
     setState(() {
       _notes = list;
+      _displayed = list;
       _loading = false;
     });
+  }
+
+  /// 实时搜索：走 sqflite 参数化 LIKE，空关键词回退全量列表。
+  Future<void> _onSearch(String raw) async {
+    final kw = raw.trim();
+    if (kw.isEmpty) {
+      setState(() => _displayed = _notes);
+      return;
+    }
+    final hits = await NotesDb.search(kw);
+    if (!mounted || kw != _searchCtrl.text.trim()) return;
+    setState(() => _displayed = hits);
+  }
+
+  /// 导出全部 notes 到应用文档目录（文件与数据库两种方式同台）。
+  Future<void> _exportJson() async {
+    final dir = await getApplicationDocumentsDirectory();
+    final file = File(p.join(dir.path, 'notes_export.json'));
+    final data = jsonEncode(_notes.map((n) => n.toMap()).toList());
+    await file.writeAsString(data);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已导出 ${_notes.length} 条到 ${file.path}')),
+    );
   }
 
   Future<void> _togglePin(Note note) async {
@@ -284,6 +334,11 @@ class _NotesListPageState extends State<NotesListPage> {
         title: const Text('备忘录 · 课堂作业10'),
         actions: [
           IconButton(
+            tooltip: '导出 JSON',
+            icon: const Icon(Icons.ios_share),
+            onPressed: _exportJson,
+          ),
+          IconButton(
             tooltip: '切换深浅色',
             icon: Icon(theme.darkMode ? Icons.light_mode : Icons.dark_mode),
             onPressed: theme.toggle,
@@ -295,43 +350,77 @@ class _NotesListPageState extends State<NotesListPage> {
         icon: const Icon(Icons.add),
         label: const Text('新增'),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _notes.isEmpty
-          ? const Center(child: Text('暂无备忘录，点右下角新增'))
-          : ListView.separated(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              itemCount: _notes.length,
-              separatorBuilder: (_, _) => const Divider(height: 1),
-              itemBuilder: (context, i) {
-                final n = _notes[i];
-                return ListTile(
-                  leading: IconButton(
-                    icon: Icon(
-                      n.pinned ? Icons.push_pin : Icons.push_pin_outlined,
-                      color: n.pinned ? Colors.red : null,
-                    ),
-                    onPressed: () => _togglePin(n),
-                  ),
-                  title: Text(
-                    n.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: Text(
-                    n.body.isEmpty ? '（无内容）' : n.body,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: () => _confirmDelete(n),
-                  ),
-                  onTap: () => _openEditor(note: n),
-                );
-              },
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: TextField(
+              controller: _searchCtrl,
+              onChanged: _onSearch,
+              decoration: InputDecoration(
+                hintText: '搜索标题或内容（LIKE 查询）',
+                prefixIcon: const Icon(Icons.search),
+                border: const OutlineInputBorder(),
+                isDense: true,
+                suffixIcon: _searchCtrl.text.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.clear),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          _onSearch('');
+                        },
+                      ),
+              ),
             ),
+          ),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _displayed.isEmpty
+                ? Center(
+                    child: Text(
+                      _notes.isEmpty
+                          ? '暂无备忘录，点右下角新增'
+                          : '没有匹配「${_searchCtrl.text.trim()}」的记录',
+                    ),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    itemCount: _displayed.length,
+                    separatorBuilder: (_, _) => const Divider(height: 1),
+                    itemBuilder: (context, i) {
+                      final n = _displayed[i];
+                      return ListTile(
+                        leading: IconButton(
+                          icon: Icon(
+                            n.pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                            color: n.pinned ? Colors.red : null,
+                          ),
+                          onPressed: () => _togglePin(n),
+                        ),
+                        title: Text(
+                          n.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          n.body.isEmpty ? '（无内容）' : n.body,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () => _confirmDelete(n),
+                        ),
+                        onTap: () => _openEditor(note: n),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }
