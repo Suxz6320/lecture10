@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart';
 
 /// 课堂作业10 · local_store
-/// 步骤一：主题记忆——深浅色开关写入 shared_preferences，重启后保持。
+/// 步骤二：备忘录 CRUD——sqflite 建 notes 表，完成新增、列表、编辑、删除。
 ///
 /// 实现要点（AI 辅助生成后已逐条验证）：
-/// 1. getInstance 是异步的，在 main() 里 await 到成员再渲染，
-///    避免在 build 里同步取值得到 null 被 ?? 默认值覆盖（EX21 病根）。
-/// 2. 写后立即 notifyListeners 让界面响应，落盘由插件后台完成。
+/// 1. sqflite 全家都是 Future，所有读写都 await，杜绝“查了个寂寞”（EX22 病根）。
+/// 2. 查询一律参数化（where + whereArgs），用户输入只是值，成不了 SQL 代码（EX23）。
+/// 3. 表结构变更必须升 version 并写 onUpgrade；本例 version=1，保持稳定（EX24 纪律）。
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final prefs = await SharedPreferences.getInstance();
@@ -15,7 +17,8 @@ Future<void> main() async {
   runApp(const LocalStoreApp());
 }
 
-/// 全局主题控制器：持有当前深浅色状态，切换时同步落盘。
+/* ------------------------------ 主题记忆 ------------------------------ */
+
 final ThemeController theme = ThemeController();
 
 class ThemeController extends ChangeNotifier {
@@ -23,13 +26,11 @@ class ThemeController extends ChangeNotifier {
 
   bool get darkMode => _darkMode;
 
-  /// 从 shared_preferences 读取已保存的主题，未设置时兜底为浅色。
   void load(SharedPreferences sp) {
     _darkMode = sp.getBool('darkMode') ?? false;
     notifyListeners();
   }
 
-  /// 切换主题并写回 shared_preferences。
   Future<void> toggle() async {
     _darkMode = !_darkMode;
     notifyListeners();
@@ -60,21 +61,227 @@ class LocalStoreApp extends StatelessWidget {
             colorSchemeSeed: Colors.teal,
           ),
           themeMode: theme.darkMode ? ThemeMode.dark : ThemeMode.light,
-          home: const HomePage(),
+          home: const NotesListPage(),
         );
       },
     );
   }
 }
 
-class HomePage extends StatelessWidget {
-  const HomePage({super.key});
+/* ------------------------------ 数据模型 ------------------------------ */
+
+class Note {
+  final int? id;
+  final String title;
+  final String body;
+  final bool pinned;
+  final DateTime updatedAt;
+
+  const Note({
+    this.id,
+    required this.title,
+    required this.body,
+    required this.pinned,
+    required this.updatedAt,
+  });
+
+  Note copyWith({
+    int? id,
+    String? title,
+    String? body,
+    bool? pinned,
+    DateTime? updatedAt,
+  }) {
+    return Note(
+      id: id ?? this.id,
+      title: title ?? this.title,
+      body: body ?? this.body,
+      pinned: pinned ?? this.pinned,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  /// sqflite 存盘结构：pinned 用 0/1，updatedAt 存 ISO 字符串。
+  Map<String, Object?> toMap() => {
+    if (id != null) 'id': id,
+    'title': title,
+    'body': body,
+    'pinned': pinned ? 1 : 0,
+    'updatedAt': updatedAt.toIso8601String(),
+  };
+
+  factory Note.fromMap(Map<String, Object?> map) {
+    return Note(
+      id: map['id'] as int?,
+      title: map['title'] as String? ?? '',
+      body: map['body'] as String? ?? '',
+      pinned: (map['pinned'] as int?) == 1,
+      updatedAt:
+          DateTime.tryParse(map['updatedAt'] as String? ?? '') ??
+          DateTime.now(),
+    );
+  }
+}
+
+/* ------------------------------ 数据库 ------------------------------ */
+
+class NotesDb {
+  static Database? _db;
+
+  static Future<Database> get database async {
+    if (_db != null) return _db!;
+    _db = await openDatabase(
+      p.join(await getDatabasesPath(), 'notes.db'),
+      version: 1,
+      onCreate: (db, v) => db.execute(
+        'CREATE TABLE notes('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+        'title TEXT NOT NULL, '
+        'body TEXT, '
+        'pinned INT DEFAULT 0, '
+        'updatedAt TEXT)',
+      ),
+    );
+    return _db!;
+  }
+
+  /// 列表：置顶优先，其余按更新时间倒序。
+  static Future<List<Note>> all() async {
+    final db = await database;
+    final rows = await db.query(
+      'notes',
+      orderBy: 'pinned DESC, updatedAt DESC',
+    );
+    return [for (final r in rows) Note.fromMap(r)];
+  }
+
+  static Future<int> insert(Note note) async {
+    final db = await database;
+    return db.insert('notes', note.toMap());
+  }
+
+  static Future<int> update(Note note) async {
+    final db = await database;
+    return db.update(
+      'notes',
+      note.toMap(),
+      where: 'id = ?',
+      whereArgs: [note.id],
+    );
+  }
+
+  static Future<int> delete(int id) async {
+    final db = await database;
+    return db.delete('notes', where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// 首次空库时注入示例数据，方便演示 CRUD 与搜索。
+  static Future<void> seedIfEmpty() async {
+    final list = await all();
+    if (list.isNotEmpty) return;
+    final now = DateTime.now();
+    await insert(
+      Note(
+        title: '买 Flutter 实战',
+        body: '第 11 章文件与网络是数据层重点，记得做笔记。',
+        pinned: true,
+        updatedAt: now.subtract(const Duration(hours: 2)),
+      ),
+    );
+    await insert(
+      Note(
+        title: '提交作业十',
+        body: '三步提交：主题记忆 / 备忘录 CRUD / 搜索与导出。',
+        pinned: false,
+        updatedAt: now.subtract(const Duration(hours: 5)),
+      ),
+    );
+    await insert(
+      Note(
+        title: '复习三种存储选型',
+        body: '文件存整体快照；sp 存少量配置；sqflite 存结构化记录。',
+        pinned: false,
+        updatedAt: now.subtract(const Duration(days: 1)),
+      ),
+    );
+  }
+}
+
+/* ------------------------------ 列表页 ------------------------------ */
+
+class NotesListPage extends StatefulWidget {
+  const NotesListPage({super.key});
+
+  @override
+  State<NotesListPage> createState() => _NotesListPageState();
+}
+
+class _NotesListPageState extends State<NotesListPage> {
+  List<Note> _notes = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  Future<void> _reload() async {
+    setState(() => _loading = true);
+    await NotesDb.seedIfEmpty();
+    final list = await NotesDb.all();
+    if (!mounted) return;
+    setState(() {
+      _notes = list;
+      _loading = false;
+    });
+  }
+
+  Future<void> _togglePin(Note note) async {
+    await NotesDb.update(
+      note.copyWith(pinned: !note.pinned, updatedAt: DateTime.now()),
+    );
+    await _reload();
+  }
+
+  Future<void> _confirmDelete(Note note) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('删除备忘录'),
+        content: Text('确定删除「${note.title}」吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await NotesDb.delete(note.id!);
+      await _reload();
+    }
+  }
+
+  Future<void> _openEditor({Note? note}) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => NoteEditorPage(existing: note)),
+    );
+    await _reload();
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('local_store · 主题记忆'),
+        title: const Text('备忘录 · 课堂作业10'),
         actions: [
           IconButton(
             tooltip: '切换深浅色',
@@ -83,41 +290,145 @@ class HomePage extends StatelessWidget {
           ),
         ],
       ),
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                theme.darkMode ? Icons.nightlight_round : Icons.wb_sunny,
-                size: 72,
-                color: Theme.of(context).colorScheme.primary,
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () => _openEditor(),
+        icon: const Icon(Icons.add),
+        label: const Text('新增'),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _notes.isEmpty
+          ? const Center(child: Text('暂无备忘录，点右下角新增'))
+          : ListView.separated(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              itemCount: _notes.length,
+              separatorBuilder: (_, _) => const Divider(height: 1),
+              itemBuilder: (context, i) {
+                final n = _notes[i];
+                return ListTile(
+                  leading: IconButton(
+                    icon: Icon(
+                      n.pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                      color: n.pinned ? Colors.red : null,
+                    ),
+                    onPressed: () => _togglePin(n),
+                  ),
+                  title: Text(
+                    n.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    n.body.isEmpty ? '（无内容）' : n.body,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.delete_outline),
+                    onPressed: () => _confirmDelete(n),
+                  ),
+                  onTap: () => _openEditor(note: n),
+                );
+              },
+            ),
+    );
+  }
+}
+
+/* ------------------------------ 新增/编辑页 ------------------------------ */
+
+class NoteEditorPage extends StatefulWidget {
+  final Note? existing;
+  const NoteEditorPage({super.key, this.existing});
+
+  @override
+  State<NoteEditorPage> createState() => _NoteEditorPageState();
+}
+
+class _NoteEditorPageState extends State<NoteEditorPage> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _bodyCtrl;
+  late bool _pinned;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleCtrl = TextEditingController(text: widget.existing?.title ?? '');
+    _bodyCtrl = TextEditingController(text: widget.existing?.body ?? '');
+    _pinned = widget.existing?.pinned ?? false;
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _bodyCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (!_formKey.currentState!.validate()) return;
+    final now = DateTime.now();
+    final note = Note(
+      id: widget.existing?.id,
+      title: _titleCtrl.text.trim(),
+      body: _bodyCtrl.text.trim(),
+      pinned: _pinned,
+      updatedAt: now,
+    );
+    if (widget.existing == null) {
+      await NotesDb.insert(note);
+    } else {
+      await NotesDb.update(note);
+    }
+    if (!mounted) return;
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.existing == null ? '新增备忘录' : '编辑备忘录')),
+      body: Form(
+        key: _formKey,
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            TextFormField(
+              controller: _titleCtrl,
+              decoration: const InputDecoration(
+                labelText: '标题',
+                border: OutlineInputBorder(),
               ),
-              const SizedBox(height: 16),
-              Text(
-                theme.darkMode ? '当前：深色主题' : '当前：浅色主题',
-                style: Theme.of(context).textTheme.titleLarge,
+              validator: (v) {
+                if (v == null || v.trim().isEmpty) return '标题不能为空';
+                if (v.trim().length < 2) return '标题至少 2 个字符';
+                return null;
+              },
+            ),
+            const SizedBox(height: 16),
+            TextFormField(
+              controller: _bodyCtrl,
+              maxLines: 6,
+              decoration: const InputDecoration(
+                labelText: '内容',
+                border: OutlineInputBorder(),
               ),
-              const SizedBox(height: 8),
-              const Text(
-                '切换后写入 shared_preferences，\n杀进程重开仍保持上次选择。',
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 24),
-              FilledButton.icon(
-                onPressed: theme.toggle,
-                icon: const Icon(Icons.swap_horiz),
-                label: const Text('切换主题'),
-              ),
-              const SizedBox(height: 24),
-              const Text(
-                '备忘录 CRUD / 搜索 / 导出 JSON\n将在后续步骤实现。',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.grey),
-              ),
-            ],
-          ),
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              title: const Text('置顶'),
+              value: _pinned,
+              onChanged: (v) => setState(() => _pinned = v),
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: _save,
+              icon: const Icon(Icons.save),
+              label: Text(widget.existing == null ? '保存' : '更新'),
+            ),
+          ],
         ),
       ),
     );
